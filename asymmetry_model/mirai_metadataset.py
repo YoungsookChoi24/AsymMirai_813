@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 import cv2
 import numpy as np
@@ -7,7 +8,8 @@ from collections import namedtuple
 from itertools import chain
 import asyncio
 import aiofiles
-from embed_explore import align_images_given_img
+from asymmetry_model.embed_explore import align_images_given_img
+from .image_preprocessing import remove_burned_in_labels
 
 exam_record = namedtuple('exam_foo', 
     ['eid', 'label', 'l_cc_img', 'l_cc_path', 'r_cc_img', 'r_cc_path', 'l_mlo_img', 'l_mlo_path', 'r_mlo_img', 'r_mlo_path'])
@@ -17,7 +19,7 @@ class MiraiMetadataset(Dataset):
     Creates a torch dataset out of a MIRAI metadata csv.
     Rows are exam_record named tuples.
     """
-    def __init__(self, metadata_frame, allow_incomplete=False, verbose=False, resizer=None, mode="training", load_images_async=True, align_images=True, oversample_cancer_rate=None, multiple_pairs_per_exam=False):
+    def __init__(self, metadata_frame, allow_incomplete=False, verbose=False, resizer=None, mode="training", load_images_async=True, align_images=True, oversample_cancer_rate=None, multiple_pairs_per_exam=False, remove_labels=False):
         """
         
         only_complete - both views, both lateralities
@@ -31,6 +33,7 @@ class MiraiMetadataset(Dataset):
         self.mode = mode
         # Whether we want to average over multiple image pairings for each view
         self.multiple_pairs_per_exam = multiple_pairs_per_exam 
+        self.remove_labels = remove_labels
         print("Using oversample_cancer_rate of", oversample_cancer_rate)
         
         # This is necessary to make batching play nice. If we allow different exams to have different
@@ -85,7 +88,7 @@ class MiraiMetadataset(Dataset):
 
             if allow_incomplete or complete_exam:
                 # exam is cached with just the paths - but the images are loaded from __getitem__
-                label = 1 if (cur_exam['years_to_cancer'].values < 15).any() else 0
+                label = 1 if (cur_exam['years_to_cancer'].values == 1).any() else 0 # <5
                 label = torch.tensor(label)
                 
                 def add_record():
@@ -123,6 +126,14 @@ class MiraiMetadataset(Dataset):
         # Most of our framework expects a channel dimension,
         # so it may be easiest to start complying with that structure
         # img = torch.tensor(img).expand(3, *img.shape)
+        if img is None:
+            raise RuntimeError(
+                f"OpenCV could not read image: {path}"
+            )
+
+        if self.remove_labels:
+            img = remove_burned_in_labels(img)
+
         if self.resizer is not None:
             img = self.resizer(img, augment=self.mode=="training")
         return img
@@ -143,6 +154,8 @@ class MiraiMetadataset(Dataset):
         img = cv2.imdecode(img_array, cv2.IMREAD_UNCHANGED)
         # img = torch.tensor(img).expand(3, *img.shape)
 
+        if self.remove_labels:
+            img = remove_burned_in_labels(img)
         if self.resizer is not None:
             img = self.resizer(img, augment=self.mode=="training")
         
@@ -178,7 +191,9 @@ class MiraiMetadataset(Dataset):
                     return res[:self.max_per_view * 2]
             
             paths = paths_from_exam('CC') + paths_from_exam('MLO')
-            
+
+        ROOT_DIR = "/mnt/data/dataset/MammoDataset/EMBED/dicom_to_png"
+        paths = [os.path.join(ROOT_DIR, path) if path is not None else None for path in paths]    
         
         if self.multiple_pairs_per_exam:
             if self.load_images_async:

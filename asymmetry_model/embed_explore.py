@@ -27,6 +27,7 @@ from random import sample
 
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import Rectangle
+from .image_preprocessing import remove_burned_in_labels
 
 tqdm.pandas()
 basepath = '/data/mammo/png/'
@@ -246,7 +247,10 @@ def run_asym_with_heatmap(exam_id,
     if type(model) is str:
         torch.cuda.set_device(device)
         model = torch.load(model, map_location = device)
-    
+
+    model_device = next(model.parameters()).device
+    model.eval()
+
     if pooling_size is not None:
         model.latent_h = pooling_size[0]
         model.latent_w = pooling_size[1]
@@ -259,14 +263,36 @@ def run_asym_with_heatmap(exam_id,
         for side in ['L', 'R']:
             cur_path = cur_exam[(cur_exam['view'] == view) & 
                                 (cur_exam['laterality'] == side)]['file_path'].values[-1]
-            imgs.append(resize_and_normalize(cv2.imread(cur_path, cv2.IMREAD_UNCHANGED), use_crop=use_crop).unsqueeze(0))
 
-    start = time.perf_counter()
-    logger.debug("Running predictions")                  
-    prediction, other = model(*tuple(imgs))
+            image = cv2.imread(cur_path, cv2.IMREAD_UNCHANGED)
+            image = remove_burned_in_labels(image)
+            imgs.append(resize_and_normalize(image, use_crop=use_crop).unsqueeze(0))
 
-    logger.info("Prediction: %s, calculated in %s", prediction, time.perf_counter() - start)
-    
+    # This must be outside both loops.
+    backbone_parameter = next(model.backbone.parameters())
+    backbone_device = backbone_parameter.device
+    backbone_dtype = backbone_parameter.dtype
+
+    imgs = [
+        image.to(
+            device=backbone_device,
+            dtype=backbone_dtype,
+        )
+        for image in imgs
+    ]
+
+    print("Backbone device:", backbone_device)
+    print("Input devices:", [image.device for image in imgs])
+    print("Number of input images:", len(imgs))
+
+    with torch.no_grad():
+
+        start = time.perf_counter()
+        logger.debug("Running predictions")                  
+        prediction, other = model(*tuple(imgs))
+
+        logger.info("Prediction: %s, calculated in %s", prediction, time.perf_counter() - start)
+        
     res = {}
     cc_heatmap = (other[0]['heatmap'] - model.initial_asym_mean) / (2 * model.initial_asym_std)
     cc_heatmap = torch.sigmoid(cc_heatmap)
@@ -328,7 +354,7 @@ def crop(img):
 
     return img[top:bottom, left:right]
 
-def resize_and_normalize(img, use_crop=False):
+def resize_and_normalize(img, use_crop=False, augment=False): # augment argument is added to match model's resizer
     img_mean = 7699.5
     img_std = 11765.06
     target_size = (1664, 2048)
@@ -477,6 +503,9 @@ def highlight_asym(asym_risk_df, original_data, target_exam, axs=None,
 
             # Read in our image, crop and align if needed
             img_data = imageio.imread(img)
+            # Remove burned-in labels from the image data
+            img_data = remove_burned_in_labels(img_data)
+
             if use_crop:
                 img_data = crop(torch.tensor(img_data / 1)).numpy()
             if align and side == 'R':
@@ -484,6 +513,8 @@ def highlight_asym(asym_risk_df, original_data, target_exam, axs=None,
                                 & (original_data['view'] == view)
                                 & (original_data['laterality'] == 'L')]['file_path'].values[-1]
                 l_img_data = imageio.imread(l_img)
+                # Remove burned-in labels from the left image data
+                l_img_data = remove_burned_in_labels(l_img_data)
                 if use_crop:
                     l_img_data = crop(torch.tensor(l_img_data / 1)).numpy()
                 _, img_data = align_images_given_img(l_img_data, img_data)
@@ -511,7 +542,14 @@ def highlight_asym(asym_risk_df, original_data, target_exam, axs=None,
             for topk_ind in range(topk_count):
                 x_loc_frac = tuple_list[topk_ind][0]
                 y_loc_frac = tuple_list[topk_ind][1]
-                weight = model.topk_weights[-topk_ind].item()
+                # weight = model.topk_weights[-topk_ind].item()
+                if (hasattr(model, "topk_weights") and model.topk_weights is not None):
+                    weight = model.topk_weights[-topk_ind].item()
+                else:
+                    # A model without top-k weighting displays its single
+                    # selected region at full opacity.
+                    weight = 1.0
+
                 if view == 'MLO':
                     heatmap = asym_results[f'mlo_heatmap'].numpy()[0]
                 else:
